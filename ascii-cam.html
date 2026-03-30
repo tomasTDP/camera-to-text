@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ASCII Cam</title>
+<style>
+  * { margin: 0; padding: 0; }
+  body { background: #0a0a0c; overflow: hidden; cursor: crosshair; }
+  canvas { display: block; }
+  video { display: none; }
+  #start { position: fixed; inset: 0; display: flex; align-items: center;
+    justify-content: center; background: #0a0a0c; z-index: 10; cursor: pointer; }
+  #start span { color: #555; font: 24px system-ui; border: 1px solid #333;
+    padding: 16px 40px; border-radius: 8px; transition: all 0.3s; }
+  #start:hover span { color: #ccc; border-color: #888; }
+  #hud { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+    display: flex; gap: 6px; z-index: 5; }
+  #hud button { background: rgba(255,255,255,0.05); border: 1px solid #333;
+    color: #777; font: 13px monospace; padding: 6px 14px; border-radius: 4px;
+    cursor: pointer; transition: all 0.2s; }
+  #hud button:hover { border-color: #888; color: #ccc; }
+  #hud button.active { border-color: #e8642a; color: #e8642a; }
+</style>
+</head>
+<body>
+<div id="start"><span>start camera</span></div>
+<canvas id="c"></canvas>
+<video id="v" playsinline autoplay muted></video>
+<div id="hud"></div>
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const video = document.getElementById('v');
+const hud = document.getElementById('hud');
+
+const RAMP = ' .\'`^",:;Il!i><~+_-?][}{1)(|/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$';
+const CELL = 10;
+const FONT = `${CELL}px monospace`;
+const PUSH_RADIUS = 120;
+const PUSH_STRENGTH = 60;
+const SPRING = 0.08;
+const DAMPING = 0.85;
+
+const sampler = document.createElement('canvas');
+const sctx = sampler.getContext('2d', { willReadFrequently: true });
+
+let cols = 0, rows = 0;
+let time = 0;
+let active = false;
+let mouse = { x: -9999, y: -9999 };
+let offsetX, offsetY, velX, velY;
+
+// --- Mask shapes ---
+// Each returns 0..1 for a grid cell (col, row) given grid dimensions
+const shapes = {
+  circle(c, r, cols, rows) {
+    const cx = cols / 2, cy = rows / 2;
+    const maxR = Math.min(cx, cy) * 0.85;
+    const dx = (c - cx) / maxR, dy = (r - cy) / maxR;
+    return Math.max(0, 1 - (dx * dx + dy * dy));
+  },
+  diamond(c, r, cols, rows) {
+    const cx = cols / 2, cy = rows / 2;
+    const maxR = Math.min(cx, cy) * 0.85;
+    const dx = Math.abs(c - cx) / maxR, dy = Math.abs(r - cy) / maxR;
+    const d = dx + dy;
+    return Math.max(0, 1 - d);
+  },
+  star(c, r, cols, rows) {
+    const cx = cols / 2, cy = rows / 2;
+    const maxR = Math.min(cx, cy) * 0.85;
+    const dx = (c - cx) / maxR, dy = (r - cy) / maxR;
+    const angle = Math.atan2(dy, dx);
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    // 5-pointed star: modulate radius with sine
+    const spikes = 5;
+    const starR = 0.5 + 0.5 * Math.cos(angle * spikes);
+    return Math.max(0, starR - dist);
+  },
+  heart(c, r, cols, rows) {
+    const cx = cols / 2, cy = rows / 2;
+    const s = Math.min(cx, cy) * 0.7;
+    // Normalized coords, flip y so heart points down
+    const x = (c - cx) / s;
+    const y = -(r - cy) / s + 0.3;
+    // Heart implicit equation: (x^2 + y^2 - 1)^3 - x^2*y^3 < 0
+    const x2 = x * x, y2 = y * y;
+    const val = (x2 + y2 - 1);
+    const h = val * val * val - x2 * y2 * y;
+    // Map to 0..1 with smooth edge
+    return Math.max(0, Math.min(1, -h * 4));
+  },
+  hexagon(c, r, cols, rows) {
+    const cx = cols / 2, cy = rows / 2;
+    const maxR = Math.min(cx, cy) * 0.8;
+    const dx = Math.abs(c - cx) / maxR, dy = Math.abs(r - cy) / maxR;
+    // Hexagon SDF: max of 3 axes
+    const d = Math.max(dx * 0.866 + dy * 0.5, dy);
+    return Math.max(0, 1 - d * 1.2);
+  },
+  triangle(c, r, cols, rows) {
+    const cx = cols / 2, cy = rows / 2;
+    const s = Math.min(cx, cy) * 0.85;
+    const x = (c - cx) / s;
+    const y = (r - cy * 0.7) / s; // shift up a bit
+    // Equilateral triangle pointing up
+    const edge1 = y - 0.9;
+    const edge2 = -0.866 * x - 0.5 * y - 0.45;
+    const edge3 =  0.866 * x - 0.5 * y - 0.45;
+    const d = Math.max(edge1, edge2, edge3);
+    return Math.max(0, Math.min(1, -d * 3));
+  },
+  full(c, r, cols, rows) {
+    // No mask — full screen
+    return 1;
+  }
+};
+
+let currentShape = 'circle';
+let mask = null;
+let targetMask = null;  // for smooth transitions
+
+function buildMask(shape) {
+  const fn = shapes[shape];
+  const m = new Float32Array(cols * rows);
+  for (let r = 0; r < rows; r++)
+    for (let c = 0; c < cols; c++)
+      m[r * cols + c] = fn(c, r, cols, rows);
+  return m;
+}
+
+function setShape(name) {
+  currentShape = name;
+  targetMask = buildMask(name);
+  // Update button states
+  hud.querySelectorAll('button').forEach(b =>
+    b.classList.toggle('active', b.dataset.shape === name));
+}
+
+// Build HUD buttons
+Object.keys(shapes).forEach((name, i) => {
+  const btn = document.createElement('button');
+  btn.textContent = `${i + 1} ${name}`;
+  btn.dataset.shape = name;
+  if (name === currentShape) btn.classList.add('active');
+  btn.addEventListener('click', () => setShape(name));
+  hud.appendChild(btn);
+});
+
+// Keyboard shortcuts: 1-7
+window.addEventListener('keydown', e => {
+  const keys = Object.keys(shapes);
+  const idx = parseInt(e.key) - 1;
+  if (idx >= 0 && idx < keys.length) setShape(keys[idx]);
+});
+
+function resize() {
+  canvas.width = innerWidth;
+  canvas.height = innerHeight;
+  cols = Math.floor(canvas.width / CELL);
+  rows = Math.floor(canvas.height / CELL);
+  sampler.width = cols;
+  sampler.height = rows;
+  mask = buildMask(currentShape);
+  targetMask = mask;
+  const n = cols * rows;
+  offsetX = new Float32Array(n);
+  offsetY = new Float32Array(n);
+  velX = new Float32Array(n);
+  velY = new Float32Array(n);
+}
+
+function sampleFrame() {
+  if (!video.videoWidth) return null;
+  sctx.save();
+  sctx.translate(cols, 0);
+  sctx.scale(-1, 1);
+  sctx.drawImage(video, 0, 0, cols, rows);
+  sctx.restore();
+  const img = sctx.getImageData(0, 0, cols, rows);
+  const d = img.data;
+
+  // Smoothly interpolate mask toward target
+  for (let i = 0; i < cols * rows; i++)
+    mask[i] += (targetMask[i] - mask[i]) * 0.08;
+
+  const grid = new Array(cols * rows);
+  for (let i = 0; i < cols * rows; i++) {
+    const p = i * 4;
+    const r = d[p], g = d[p + 1], b = d[p + 2];
+    const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+    const m = mask[i];
+    const brightness = lum * m;
+    const ci = Math.floor(brightness * (RAMP.length - 1));
+    grid[i] = { ch: RAMP[ci], r, g, b, brightness, mask: m };
+  }
+  return grid;
+}
+
+function updatePhysics() {
+  const mx = mouse.x, my = mouse.y;
+  const r2 = PUSH_RADIUS * PUSH_RADIUS;
+  for (let row = 0; row < rows; row++) {
+    for (let col = 0; col < cols; col++) {
+      const i = row * cols + col;
+      const gx = col * CELL + CELL / 2;
+      const gy = row * CELL + CELL / 2;
+      const px = gx + offsetX[i];
+      const py = gy + offsetY[i];
+      const dx = px - mx, dy = py - my;
+      const dist2 = dx * dx + dy * dy;
+      if (dist2 < r2 && dist2 > 1) {
+        const dist = Math.sqrt(dist2);
+        const force = (1 - dist / PUSH_RADIUS) * PUSH_STRENGTH;
+        velX[i] += (dx / dist) * force * 0.3;
+        velY[i] += (dy / dist) * force * 0.3;
+      }
+      velX[i] -= offsetX[i] * SPRING;
+      velY[i] -= offsetY[i] * SPRING;
+      velX[i] *= DAMPING;
+      velY[i] *= DAMPING;
+      offsetX[i] += velX[i];
+      offsetY[i] += velY[i];
+    }
+  }
+}
+
+function render() {
+  if (!active) return;
+  requestAnimationFrame(render);
+  time += 0.016;
+
+  ctx.fillStyle = '#0a0a0c';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  const grid = sampleFrame();
+  if (!grid) return;
+
+  updatePhysics();
+
+  ctx.font = FONT;
+  ctx.textBaseline = 'top';
+  const pulse = 0.5 + 0.5 * Math.sin(time * 2);
+
+  for (let row = 0; row < rows; row++) {
+    for (let col = 0; col < cols; col++) {
+      const i = row * cols + col;
+      const cell = grid[i];
+      if (cell.brightness < 0.01) continue;
+
+      const m = cell.mask;
+      const tint = 0.4 + 0.6 * m;
+      const cr = Math.min(255, cell.r * tint + 40 * m * pulse);
+      const cg = Math.min(255, cell.g * tint * 0.85 + 20 * m * pulse);
+      const cb = Math.min(255, cell.b * tint * 0.5);
+      const alpha = 0.3 + 0.7 * m;
+
+      const drawX = col * CELL + offsetX[i];
+      const drawY = row * CELL + offsetY[i];
+
+      ctx.fillStyle = `rgba(${cr | 0},${cg | 0},${cb | 0},${alpha.toFixed(2)})`;
+      ctx.fillText(cell.ch, drawX, drawY);
+    }
+  }
+
+  // Mouse cursor glow
+  if (mouse.x > 0) {
+    ctx.beginPath();
+    ctx.arc(mouse.x, mouse.y, PUSH_RADIUS, 0, Math.PI * 2);
+    const grad = ctx.createRadialGradient(mouse.x, mouse.y, 0, mouse.x, mouse.y, PUSH_RADIUS);
+    grad.addColorStop(0, 'rgba(255, 120, 40, 0.06)');
+    grad.addColorStop(1, 'rgba(255, 120, 40, 0)');
+    ctx.fillStyle = grad;
+    ctx.fill();
+  }
+}
+
+// --- Mouse tracking ---
+window.addEventListener('mousemove', e => { mouse.x = e.clientX; mouse.y = e.clientY; });
+window.addEventListener('mouseout', () => { mouse.x = -9999; mouse.y = -9999; });
+
+// --- Init ---
+resize();
+addEventListener('resize', resize);
+
+document.getElementById('start').addEventListener('click', async () => {
+  const label = document.querySelector('#start span');
+  label.textContent = 'requesting camera...';
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' }
+    });
+    video.srcObject = stream;
+    await new Promise((resolve, reject) => {
+      video.onloadedmetadata = () => video.play().then(resolve).catch(reject);
+      video.onerror = reject;
+      setTimeout(() => reject(new Error('timeout')), 10000);
+    });
+    await new Promise(r => requestAnimationFrame(r));
+    document.getElementById('start').style.display = 'none';
+    active = true;
+    requestAnimationFrame(render);
+  } catch (e) {
+    label.textContent = 'camera failed — ' + e.message;
+    console.error(e);
+  }
+});
+</script>
+</body>
+</html>
